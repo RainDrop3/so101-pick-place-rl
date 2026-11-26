@@ -1,101 +1,80 @@
+# Advanced Pick-and-Place 설정 파일
+# - 규정 고정 값(TERM_PROJECT.pdf)과 SIMULATION_PLAN.md v2.1 판정 규칙(M1·M2)을 반영
+# - control 의 pitch/roll/그리퍼 값은 Phase 0 Decision Gate 측정 후 확정 (잠정값)
+# - observation / reward / training 은 아직 TBD
+
+environment_version: advanced_pick_place_v0.2
+
 task:
   surface_z_m: -0.0048495945
-  workspace:
-    eef_x:
-    - 0.15
-    - 0.4
-    eef_y:
-    - -0.14
-    - 0.14
-    eef_z:
-    - 0.008
-    - 0.035
-    cube_x:
-    - 0.14
-    - 0.41
-    cube_y:
-    - -0.13
-    - 0.13
+
   object:
-    half_size_m: 0.0125
-    push_height_m: 0.0125
-    initial_yaw_random: true
-    behind_distance_m: 0.03
+    half_size_m: 0.0125        # 25 mm 큐브 (규정 고정)
+    initial_yaw_random: true   # yaw [-pi, pi] 무작위 (규정 고정)
+
+  # TERM_PROJECT.pdf Advanced 시작 배치 (base_link, m)
   spawn_regions:
     object_cube:
-      x:
-      - 0.295
-      - 0.315
-      y:
-      - -0.075
-      - 0.075
-    target_cube:
-      x:
-      - 0.355
-      - 0.385
-      y:
-      - -0.075
-      - 0.075
-    minimum_center_distance_m: 0.06
+      x: [0.270, 0.330]
+      y: [-0.060, 0.060]
     max_reset_attempts: 200
-  scenario:
-    probabilities:
-      straight: 0.34
-      diagonal_left: 0.33
-      diagonal_right: 0.33
-    straight_max_abs_delta_y_m: 0.025
-  robot:
-    initial_qpos:
-    - -5.21229e-05
-    - -0.767110505
-    - 1.51528516
-    - 0.0
-    - 0.0
-    - 0.2
-    fixed_wrist_flex_rad: 0.0
-    fixed_wrist_roll_rad: 0.0
-    fixed_gripper_rad: 0.2
-  control:
-    action_scale_m:
-    - 0.008
-    - 0.008
-    - 0.005
-    frame_skip: 25
-    ik_iterations: 45
-    ik_damping: 0.015
-    max_joint_delta_rad: 0.22
-    max_initial_ik_error_m: 0.001
-    max_accepted_ik_error_m: 0.01
+
+  # TERM_PROJECT.pdf Advanced 목표 정사각형 (base_link, m)
+  target_square:
+    center_xy: [0.390, 0.000]
+    half_size_m: 0.025         # 50 x 50 mm (규정 고정)
+
+  # TERM_PROJECT.pdf 시간 규정
   episode:
-    max_steps: 220
-    minimum_cube_z_above_surface_m: -0.002
-    maximum_cube_z_above_surface_m: 0.065
-training:
-  total_timesteps: 120000
-  seed: 12
-  device: cpu
-  learning_rate: 0.0003
-  buffer_size: 100000
-  learning_starts: 5000
-  batch_size: 256
-  gamma: 0.99
-  tau: 0.005
-  ent_coef: auto_0.1
-  train_freq: 1
-  gradient_steps: 1
-  network_architecture:
-  - 128
-  - 128
-  log_interval: 20
-  progress_interval: 5000
-  checkpoint_frequency: 10000
-  validation_interval: 30000
-  evaluation_episodes_per_scenario: 10
-  validation_seed: 50000
+    max_time_s: 30.0           # 물리 시간 30초 상한 (규정 고정) -> 600 steps
+    hold_duration_s: 2.0       # 2초 이상 유지 (규정 고정) -> 41 steps (스텝 종료 평가)
+    frame_skip: 25             # 0.002 s * 25 = 0.05 s/step
+    reset_settle_substeps: 50  # 리셋 후 0.1 s 안정화 (시간 0 으로 되돌림)
+
+  # 시뮬 접촉·액추에이터 파라미터 (제공 모델 파일은 수정하지 않고 로드 후 런타임 적용)
+  # Phase 0 probe (outputs/phase0/grasp_physics_probe.json): 원본은 그리퍼 토크 포화(3.35 N·m)로
+  # 큐브 침투 9.6 mm·파지 성공 25% -> 아래 설정에서 침투 2.9 mm·성공 100% (12조합)
+  # 실물 대응: STS3215 그리퍼 토크 한계를 ~1 N·m 로 설정 (1차 방문에서 실측 확인)
+  physics:
+    gripper_force_limit_nm: 1.0
+    cone: elliptic
+    impratio: 10.0
+    cube_solref: [0.004, 1.0]
+    cube_solimp: [0.95, 0.99, 0.001]
+
+  # 성공 판정 (SIMULATION_PLAN.md v2.1 §2-2)
+  judge:
+    lift_height_m: 0.025             # 양턱 동시 접촉 + 밑면 25 mm 이상
+    lift_consecutive_steps: 3
+    surface_rest_tolerance_m: 0.002  # 밑면 평탄/바닥 판정 (≈4.6°)
+    rest_speed_mps: 0.02
+    release_open_rad: 0.35           # FK: 0.35 rad ≈ 42 mm 개방
+    release_separation_m: 0.035      # EEF-큐브 중심 이격
+    funnel_reach_m: 0.030
+    funnel_transport_lift_m: 0.015
+    funnel_transport_xy_m: 0.030
+
+  # Action / 제어 (잠정: Decision Gate 1~3 결과로 확정)
+  control:
+    pitch_deg: 45.0                  # Gate 2 (파지~해제 고정)
+    wrist_roll_deg: 92.79            # FK 실측 수평 닫힘 roll (+92.79 / -87.21)
+    action_scale_m: [0.008, 0.008, 0.008]
+    gripper_open_rad: 0.60           # FK: ≈ 58~66 mm 개방 (대각선 35.4 mm + 여유)
+    gripper_close_rad: -0.17         # 관절 하한까지 명령 -> 큐브에서 정지(stall)
+    gripper_hysteresis: 0.2          # > +0.2 닫힘, < -0.2 열림
+    tcp_workspace:
+      x: [0.15, 0.45]
+      y: [-0.15, 0.15]
+      z_above_surface: [0.006, 0.20] # 턱 최저점은 TCP 아래 6.1 mm
+    max_target_lead_m: 0.03
+    ik_max_error_m: 0.005
+    initial_tcp: [0.24, 0.0, 0.12]   # 준비 자세 (빈 그리퍼, 스폰 구역 비접촉)
+
+  observation: null            # TBD (M5: 큐브 base_link XY, 기하학적 가림, 래치 비트)
+  reward: null                 # TBD (M3: 단계 단조 잠재함수)
+
+training: null                 # TBD
+
 evaluation:
-  seed: 12000
-  episodes_by_scenario:
-    straight: 34
-    diagonal_left: 33
-    diagonal_right: 33
-environment_version: random_xy_pixel38_reward_step_v1
+  # TERM_PROJECT.pdf 시뮬레이션 최종 평가: Seed 0~9, 10회 시험 (명목 조건, DR OFF)
+  seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
