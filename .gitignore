@@ -1,0 +1,20 @@
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Training outputs & large artifacts
+outputs/
+*.zip
+*.mp4
+*.avi
+*.tar
+MUJOCO_LOG.TXT
+
+# Existing legacy / backup local folders (kept untouched outside Git tracking)
+/test1/
+/test2/
+/week12/
+/week12(original)/
