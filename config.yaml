@@ -3,7 +3,7 @@
 # - control 의 pitch/roll/그리퍼 값은 Phase 0 Decision Gate 측정 후 확정 (잠정값)
 # - observation / reward / training 은 아직 TBD
 
-environment_version: advanced_pick_place_v0.2
+environment_version: advanced_pick_place_v0.3_obs29
 
 task:
   surface_z_m: -0.0048495945
@@ -70,10 +70,30 @@ task:
     ik_max_error_m: 0.005
     initial_tcp: [0.24, 0.0, 0.12]   # 준비 자세 (빈 그리퍼, 스폰 구역 비접촉)
 
-  observation: null            # TBD (M5: 큐브 base_link XY, 기하학적 가림, 래치 비트)
-  reward: null                 # TBD (M3: 단계 단조 잠재함수)
+  observation:
+    version: sim_to_real_29d_v1
+  reward:
+    default_scenario: s2
 
-training: null                 # TBD
+training:
+  total_timesteps: 150000
+  seed: 42
+  device: cpu
+  learning_rate: 0.0003
+  buffer_size: 200000
+  learning_starts: 5000
+  batch_size: 256
+  gamma: 0.99
+  tau: 0.005
+  ent_coef: auto
+  train_freq: 1
+  gradient_steps: 1
+  network_architecture: [256, 256]
+  log_interval: 10
+  progress_interval: 10000
+  checkpoint_frequency: 25000
+  validation_interval: 25000
+  validation_seeds: [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119]
 
 evaluation:
   # TERM_PROJECT.pdf 시뮬레이션 최종 평가: Seed 0~9, 10회 시험 (명목 조건, DR OFF)

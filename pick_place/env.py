@@ -30,8 +30,9 @@ import yaml
 
 from .kinematics import ARM_JOINTS, ArmKinematics
 from .observation import IMAGE_HEIGHT, IMAGE_WIDTH, PickPlaceObservationBuilder
+from .reward import get_reward_function
 
-ENVIRONMENT_VERSION = "advanced_pick_place_v0.2"
+ENVIRONMENT_VERSION = "advanced_pick_place_v0.3_obs29"
 ROBOT_JOINT_NAMES = (
     "shoulder_pan",
     "shoulder_lift",
@@ -65,6 +66,7 @@ class PickPlaceEnv(gym.Env):
         config_path: Optional[str] = None,
         model_path: Optional[str] = None,
         reward_function: Optional[Callable[..., tuple[float, dict[str, float]]]] = None,
+        reward_name: Optional[str] = None,
         render_mode: Optional[str] = None,
         physics_override: Optional[dict[str, Any]] = None,
     ) -> None:
@@ -72,7 +74,12 @@ class PickPlaceEnv(gym.Env):
         if render_mode not in (None, "rgb_array"):
             raise ValueError("render_mode must be None or 'rgb_array'")
         self.render_mode = render_mode
-        self._reward_function = reward_function  # TBD (reward.py); None -> 0.0
+        if reward_function is not None:
+            self._reward_function = reward_function
+        elif reward_name is not None:
+            self._reward_function = get_reward_function(reward_name)
+        else:
+            self._reward_function = None
         self.environment_version = ENVIRONMENT_VERSION
 
         self.config_path = Path(config_path or project_directory() / "config.yaml").resolve()
@@ -172,8 +179,13 @@ class PickPlaceEnv(gym.Env):
 
         self.metadata = {**self.metadata, "render_fps": max(1, int(round(1.0 / self._dt_step)))}
 
-        self._observation_builder = PickPlaceObservationBuilder(self.config.get("observation"))
-        self.observation_space = self._observation_builder.space  # TBD (observation.py)
+        self._joint_ranges = m.jnt_range[self._joint_ids].copy()
+        self._observation_builder = PickPlaceObservationBuilder(
+            joint_ranges=self._joint_ranges,
+            ws_low=self._ws_low,
+            ws_high=self._ws_high,
+        )
+        self.observation_space = self._observation_builder.space
         self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(4,), dtype=np.float32)
 
         # initial joint configuration from IK (ready pose, empty open gripper)
@@ -229,6 +241,7 @@ class PickPlaceEnv(gym.Env):
         self._spawn = (float("nan"), float("nan"), float("nan"))
         self._step_contacts = self._empty_contacts()
         self._ik_rejected = False
+        self._previous_action = np.zeros(4, dtype=np.float64)
 
     @staticmethod
     def _empty_contacts() -> dict[str, bool]:
@@ -395,7 +408,8 @@ class PickPlaceEnv(gym.Env):
         self._tcp_target = self.eef_position().copy()
         self._spawn = (sx, sy, syaw)
         self._observation_builder.reset()
-        return None, self._build_info(success=False, failure=False, failure_reason="")
+        obs = self._build_observation()
+        return obs, self._build_info(success=False, failure=False, failure_reason="")
 
     # ------------------------------------------------------------------ action
     def _apply_action(self, action: np.ndarray) -> None:
@@ -429,18 +443,55 @@ class PickPlaceEnv(gym.Env):
             return True, "cube_out_of_workspace"
         return False, ""
 
+    def _build_observation(self) -> np.ndarray:
+        eef = self.eef_position()
+        cube = self.cube_position()
+        return self._observation_builder.build({
+            "joint_qpos": self.data.qpos[self._joint_qpos_adr],
+            "eef_xyz": eef,
+            "tcp_target": self._tcp_target,
+            "cube_xy": cube[:2],
+            "target_xy": self._target_center_xy,
+            "cube_yaw": self.cube_yaw(),
+            "previous_action": self._previous_action,
+            "grip_latch_closed": self._grip_latch_closed,
+            "eef_z_above_surface": float(eef[2] - self._surface_z),
+        })
+
+    def _reward_snapshot(self) -> dict[str, Any]:
+        eef = self.eef_position()
+        cube = self.cube_position()
+        return {
+            "dist_eef_cube": float(np.linalg.norm(eef - cube)),
+            "dist_cube_target_xy": float(np.linalg.norm(cube[:2] - self._target_center_xy)),
+            "cube_bottom_above": self.cube_bottom_above_surface(),
+            "has_lifted": bool(self._has_lifted),
+            "lift_reset_count": int(self._lift_reset_count),
+            "both_jaws": bool(self.is_both_jaws_touching()),
+            "cube_touching_robot": bool(self.is_cube_touching_robot()),
+            "bottom_xy_inside": bool(self.bottom_xy_inside()),
+            "resting_on_floor": bool(self.resting_on_floor()),
+            "is_fully_released": bool(self.is_fully_released()),
+            "gripper_qpos": float(self.data.qpos[self._grip_qadr]),
+            "hold_ratio": float(self._hold_steps) / float(max(1, self._hold_required_steps)),
+        }
+
     # -------------------------------------------------------------------- step
     def step(self, action: np.ndarray):
-        self._apply_action(np.asarray(action, dtype=np.float64))
-        return self._simulate_and_judge(np.asarray(action, dtype=np.float64))
+        a = np.clip(np.asarray(action, dtype=np.float64).reshape(4), -1.0, 1.0)
+        before = self._reward_snapshot() if self._reward_function is not None else None
+        self._apply_action(a)
+        self._previous_action = a.copy()
+        return self._simulate_and_judge(a, before=before)
 
     def step_ctrl(self, ctrl: dict[str, float]):
         """Test helper: set raw actuator targets for this step (bypasses IK/action)."""
+        before = self._reward_snapshot() if self._reward_function is not None else None
         for name, v in ctrl.items():
             self.data.ctrl[self.model.actuator(name).id] = v
-        return self._simulate_and_judge(np.zeros(4))
+        return self._simulate_and_judge(np.zeros(4), before=before)
 
-    def _simulate_and_judge(self, action: np.ndarray):
+    def _simulate_and_judge(self, action: np.ndarray, before: Optional[dict[str, Any]] = None):
         m, d = self.model, self.data
         robot_any = False
         for _ in range(self._frame_skip):
@@ -473,10 +524,19 @@ class PickPlaceEnv(gym.Env):
 
         reward, terms = 0.0, {}
         if self._reward_function is not None:
-            reward, terms = self._reward_function(env=self, action=action, success=success, failure=failure)
+            after = self._reward_snapshot()
+            reward, terms = self._reward_function(
+                before=before if before is not None else after,
+                after=after,
+                action=action,
+                success=success,
+                failure=failure,
+                env=self,
+            )
+        obs = self._build_observation()
         info = self._build_info(success=success, failure=failure, failure_reason=failure_reason)
         info["reward_terms"] = terms
-        return None, float(reward), terminated, truncated, info  # obs: TBD (observation.py)
+        return obs, float(reward), terminated, truncated, info
 
     def _update_judgment(self) -> None:
         bottom = self.cube_bottom_above_surface()
