@@ -1,29 +1,27 @@
 #!/usr/bin/env python3
-"""Phase 1 Pilot: Train & Evaluate Candidate C (4-Step 6D Skill Parameter SAC + Soft-Drop).
+"""Phase 1 Finalization: 2-Stage Curriculum SAC + Optimal reward.py + BestModel EvalCallback.
 
-- Hybrid compute: CPU SubprocVecEnv (8 workers) for MuJoCo rollouts + GTX 1660 Ti CUDA
-  for SAC network updates (with automatic CPU fallback).
-- Training seeds strictly >= 1000 (NEVER 0..9 or 100..129).
-- Evaluation strictly on dev seeds 100..129 under both:
-  1) Clean (Nominal, DR OFF)
-  2) Sim-to-Real Stress Test (+-5 mm XY bias/noise, +-10 deg yaw, +-30% friction, 50 ms latency)
-- Explicitly reloads the saved .zip policy via SAC.load() before final evaluation.
+- Stage 1 (Clean Curriculum, 6,000 steps): Locks Q-function onto exact center margin & yaw alignment.
+- Stage 2 (Full Sim-to-Real DR, 10,000 steps): Fine-tunes robustness under +-5 mm XY bias/jitter,
+  +-10 deg yaw noise, +-30% friction, +-20% mass, and 0..50 ms latency.
+- BestModelEvalCallback periodically evaluates on dev seeds 100..129 (clean + stress) and saves
+  the best checkpoint to models_rl/cand_c_sac_best.zip.
+- Final verification strictly reloads models_rl/cand_c_sac_best.zip via SAC.load().
+- NEVER uses final evaluation seeds 0..9.
 """
 
 from __future__ import annotations
 
 import json
-import multiprocessing as mp
-import os
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 import torch
 from stable_baselines3 import SAC
+from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.vec_env import SubprocVecEnv
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -33,60 +31,36 @@ if str(REPO_ROOT) not in sys.path:
 from phase1.skill_env import DRConfig, PickPlaceSkill6DEnv
 
 DEV_SEEDS = list(range(100, 130))  # Dev-only validation seeds (NEVER 0..9)
-MODEL_OUT = REPO_ROOT / "models_rl" / "cand_c_sac.zip"
+BEST_MODEL_OUT = REPO_ROOT / "models_rl" / "cand_c_sac_best.zip"
+FINAL_MODEL_OUT = REPO_ROOT / "models_rl" / "cand_c_sac.zip"
 RESULTS_OUT = REPO_ROOT / "results" / "phase1_cand_c_eval.json"
 
 
-def make_train_env(rank: int, base_seed: int = 10000) -> Callable[[], PickPlaceSkill6DEnv]:
+def make_env(rank: int, *, use_dr: bool, base_seed: int) -> Callable[[], PickPlaceSkill6DEnv]:
     def _init() -> PickPlaceSkill6DEnv:
-        env = PickPlaceSkill6DEnv(
-            dr_config=DRConfig.train_dr(),
+        return PickPlaceSkill6DEnv(
+            dr_config=DRConfig.train_dr() if use_dr else DRConfig.clean(),
             train_seed_offset=base_seed + rank * 1000,
         )
-        return env
     return _init
 
 
-def _eval_worker(args: tuple[str | None, str, int]) -> dict[str, Any]:
-    """Evaluate either zero-action baseline (model_path=None) or reloaded SAC model on 1 seed."""
-    model_path, mode, seed = args
+def evaluate_in_process(
+    policy: SAC | None,
+    mode: str,
+    label: str,
+    seeds: list[int] = DEV_SEEDS,
+    verbose: bool = True,
+    env: PickPlaceSkill6DEnv | None = None,
+) -> dict[str, Any]:
     dr = DRConfig.clean() if mode == "clean" else DRConfig.stress_eval()
-    env = PickPlaceSkill6DEnv(dr_config=dr)
-
-    policy = None
-    if model_path is not None:
-        # CPU inference inside worker avoids 8x CUDA context memory overhead
-        policy = SAC.load(model_path, device="cpu")
-
-    obs, _ = env.reset(seed=seed)
-    total_rew = 0.0
-    actions = []
-    done = False
-    info: dict[str, Any] = {}
-    while not done:
-        if policy is None:
-            act = np.zeros(6, dtype=np.float32)
-        else:
-            act, _ = policy.predict(obs, deterministic=True)
-        actions.append([float(x) for x in act])
-        obs, rew, term, trunc, info = env.step(act)
-        total_rew += float(rew)
-        done = bool(term or trunc)
-
-    info["seed"] = seed
-    info["mode"] = mode
-    info["total_reward"] = total_rew
-    info["actions"] = actions
-    return info
-
-
-def evaluate_policy(model_path: str | None, mode: str, label: str) -> dict[str, Any]:
-    dr = DRConfig.clean() if mode == "clean" else DRConfig.stress_eval()
-    env = PickPlaceSkill6DEnv(dr_config=dr)
-    policy = SAC.load(model_path, device="cpu") if model_path is not None else None
+    if env is None:
+        env = PickPlaceSkill6DEnv(dr_config=dr)
+    else:
+        env.dr = dr
 
     trials = []
-    for seed in DEV_SEEDS:
+    for seed in seeds:
         obs, _ = env.reset(seed=seed)
         total_rew = 0.0
         actions = []
@@ -135,80 +109,191 @@ def evaluate_policy(model_path: str | None, mode: str, label: str) -> dict[str, 
         "funnel_rates": funnel_rates,
         "trials": trials,
     }
-    print(
-        f"[{label:22s} | {mode:6s}] "
-        f"Succ={summary['success_rate']*100:5.1f}% | "
-        f"Margin={summary['margin_mm_mean']:+5.2f}mm (min {summary['margin_mm_min']:+5.2f}) | "
-        f"|yaw|={summary['final_abs_ym90_deg_mean']:4.2f}° | "
-        f"Time={summary['elapsed_time_s_mean']:4.2f}s | "
-        f"Col={summary['abnormal_collision_rate']*100:4.1f}% | "
-        f"MonClr={summary['min_monitor_clear_mm_min']:5.1f}mm | "
-        f"Rew={summary['total_reward_mean']:+6.2f}"
-    )
+    if verbose:
+        print(
+            f"[{label:22s} | {mode:6s}] "
+            f"Succ={summary['success_rate']*100:5.1f}% | "
+            f"Margin={summary['margin_mm_mean']:+5.2f}mm (min {summary['margin_mm_min']:+5.2f}) | "
+            f"|yaw|={summary['final_abs_ym90_deg_mean']:4.2f}° | "
+            f"Time={summary['elapsed_time_s_mean']:4.2f}s | "
+            f"Col={summary['abnormal_collision_rate']*100:4.1f}% | "
+            f"MonClr={summary['min_monitor_clear_mm_min']:5.1f}mm | "
+            f"Rew={summary['total_reward_mean']:+6.2f}",
+            flush=True,
+        )
     return summary
+
+
+class BestDualEvalCallback(BaseCallback):
+    """Evaluate periodically on dev seeds 100..129 (clean + stress) and save best checkpoint."""
+
+    def __init__(
+        self,
+        *,
+        eval_freq: int,
+        save_path: Path,
+        stage_name: str,
+        best_state: dict[str, Any],
+        eval_env: PickPlaceSkill6DEnv,
+        eval_seeds: list[int] = DEV_SEEDS,
+    ) -> None:
+        super().__init__()
+        self.eval_freq = int(eval_freq)
+        self.save_path = save_path
+        self.stage_name = stage_name
+        self.best_state = best_state
+        self.eval_env = eval_env
+        self.eval_seeds = eval_seeds
+        self._next_eval = self.eval_freq
+
+    def _on_step(self) -> bool:
+        if self.num_timesteps < self._next_eval:
+            return True
+        while self._next_eval <= self.num_timesteps:
+            self._next_eval += self.eval_freq
+
+        c_res = evaluate_in_process(
+            self.model, "clean", f"{self.stage_name}@{self.num_timesteps}", self.eval_seeds, verbose=False, env=self.eval_env
+        )
+        s_res = evaluate_in_process(
+            self.model, "stress", f"{self.stage_name}@{self.num_timesteps}", self.eval_seeds, verbose=False, env=self.eval_env
+        )
+        # Rank by combined success rate first, then combined margin & yaw alignment
+        score = (
+            round(c_res["success_rate"] + s_res["success_rate"], 4),
+            round(0.5 * (c_res["margin_mm_mean"] + s_res["margin_mm_mean"]) - 0.1 * (c_res["final_abs_ym90_deg_mean"] + s_res["final_abs_ym90_deg_mean"]), 3),
+        )
+        improved = score > self.best_state["score"]
+        if improved:
+            self.best_state["score"] = score
+            self.best_state["step"] = int(self.num_timesteps)
+            self.best_state["stage"] = self.stage_name
+            self.save_path.parent.mkdir(parents=True, exist_ok=True)
+            self.model.save(str(self.save_path))
+        self.best_state["history"].append({
+            "stage": self.stage_name,
+            "step": int(self.num_timesteps),
+            "clean_succ": c_res["success_rate"],
+            "stress_succ": s_res["success_rate"],
+            "clean_margin_mm": c_res["margin_mm_mean"],
+            "stress_margin_mm": s_res["margin_mm_mean"],
+            "clean_yaw_deg": c_res["final_abs_ym90_deg_mean"],
+            "stress_yaw_deg": s_res["final_abs_ym90_deg_mean"],
+            "saved_best": improved,
+        })
+        tag = " *NEW BEST*" if improved else ""
+        print(
+            f"  [EVAL {self.stage_name} @{self.num_timesteps:5d}] "
+            f"Clean={c_res['success_rate']*100:5.1f}% (M={c_res['margin_mm_mean']:+5.2f}mm, yaw={c_res['final_abs_ym90_deg_mean']:4.2f}°) | "
+            f"Stress={s_res['success_rate']*100:5.1f}% (M={s_res['margin_mm_mean']:+5.2f}mm, yaw={s_res['final_abs_ym90_deg_mean']:4.2f}°){tag}",
+            flush=True,
+        )
+        return True
 
 
 def main() -> None:
     t0 = time.perf_counter()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dev_name = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
-    n_envs = 8
-    total_timesteps = 12000  # 3,000 full 4-step pick-and-place episodes with DR
+    n_envs = 4            # Safe for WSL 7.6 GiB RAM alongside CUDA + eval_env
+    stage1_steps = 5000   # 1,250 clean episodes
+    stage2_steps = 9000   # 2,250 full-DR episodes
 
-    print(f"=== Phase 1 Candidate C Pilot (device={device} [{dev_name}], SubprocVecEnv={n_envs}, steps={total_timesteps}) ===")
+    print(
+        f"=== Phase 1 Candidate C Final (device={device} [{dev_name}], SubprocVecEnv={n_envs}, "
+        f"Curriculum={stage1_steps} clean + {stage2_steps} DR) ===",
+        flush=True,
+    )
 
-    # 1. Pre-training baseline (zero-action prior a=0) on Seed 100..129
+    # Single reusable evaluation env (avoids reloading 297 STL meshes in parent RAM)
+    shared_eval_env = PickPlaceSkill6DEnv(dr_config=DRConfig.clean())
+
+    # 1. Pre-training Zero-Action Prior baseline on Seed 100..129
     print("\n--- 1. Pre-Training Zero-Action Prior Baseline (Seed 100..129) ---")
-    base_clean = evaluate_policy(None, "clean", "ZeroAction-Prior")
-    base_stress = evaluate_policy(None, "stress", "ZeroAction-Prior")
+    base_clean = evaluate_in_process(None, "clean", "ZeroAction-Prior", env=shared_eval_env)
+    base_stress = evaluate_in_process(None, "stress", "ZeroAction-Prior", env=shared_eval_env)
 
-    # 2. Train SAC with DR (hybrid CPU SubprocVecEnv + GPU CUDA updates)
-    print("\n--- 2. Training Candidate C SAC (4-Step 6D Skill MDP + DR) ---")
+    best_state: dict[str, Any] = {"score": (-1.0, -999.0), "step": 0, "stage": "", "history": []}
+
+    # 2. Stage 1: Clean Curriculum
+    print(f"\n--- 2. Stage 1: Clean Curriculum Training ({stage1_steps} steps) ---", flush=True)
     t_train0 = time.perf_counter()
-    vec_env = SubprocVecEnv([make_train_env(i) for i in range(n_envs)])
+    env_s1 = SubprocVecEnv([make_env(i, use_dr=False, base_seed=20000) for i in range(n_envs)])
     model = SAC(
         "MlpPolicy",
-        vec_env,
+        env_s1,
         learning_rate=3e-4,
-        buffer_size=50_000,
-        learning_starts=400,
+        buffer_size=60_000,
+        learning_starts=320,
         batch_size=256,
         tau=0.005,
         gamma=0.99,
         train_freq=1,
-        gradient_steps=8,
+        gradient_steps=4,
         ent_coef="auto_0.05",
-        target_entropy=-3.0,
+        target_entropy=-3.5,
         policy_kwargs={"net_arch": [256, 256]},
         device=device,
         seed=42,
-        verbose=1,
+        verbose=0,
     )
-    model.learn(total_timesteps=total_timesteps, log_interval=50)
+    cb1 = BestDualEvalCallback(
+        eval_freq=2500, save_path=BEST_MODEL_OUT, stage_name="S1-Clean",
+        best_state=best_state, eval_env=shared_eval_env,
+    )
+    model.learn(total_timesteps=stage1_steps, callback=cb1, reset_num_timesteps=True)
+    env_s1.close()
+
+    # 3. Stage 2: Full Sim-to-Real DR Fine-Tuning
+    print(f"\n--- 3. Stage 2: Sim-to-Real DR Fine-Tuning ({stage2_steps} steps) ---", flush=True)
+    env_s2 = SubprocVecEnv([make_env(i, use_dr=True, base_seed=40000) for i in range(n_envs)])
+    model.set_env(env_s2)
+    # Lower learning rate slightly for stable fine-tuning under noisy DR
+    for opt in (model.actor.optimizer, model.critic.optimizer):
+        for pg in opt.param_groups:
+            pg["lr"] = 1.5e-4
+    cb2 = BestDualEvalCallback(
+        eval_freq=2250, save_path=BEST_MODEL_OUT, stage_name="S2-DR",
+        best_state=best_state, eval_env=shared_eval_env,
+    )
+    model.learn(total_timesteps=stage2_steps, callback=cb2, reset_num_timesteps=False)
+    env_s2.close()
     train_elapsed_s = time.perf_counter() - t_train0
-    vec_env.close()
 
-    MODEL_OUT.parent.mkdir(parents=True, exist_ok=True)
-    model.save(str(MODEL_OUT))
-    print(f"Saved trained SAC model to {MODEL_OUT} (train time: {train_elapsed_s:.1f}s)")
+    FINAL_MODEL_OUT.parent.mkdir(parents=True, exist_ok=True)
+    model.save(str(FINAL_MODEL_OUT))
+    print(
+        f"Training done in {train_elapsed_s:.1f}s | Best checkpoint: {best_state['stage']} @{best_state['step']} "
+        f"(saved to {BEST_MODEL_OUT})",
+        flush=True,
+    )
 
-    # 3. Reload saved .zip policy and evaluate on Seed 100..129 (clean & Sim2Real stress)
-    print("\n--- 3. Post-Training Reloaded SAC Evaluation (Seed 100..129) ---")
-    rl_clean = evaluate_policy(str(MODEL_OUT), "clean", "CandC-SAC-Reloaded")
-    rl_stress = evaluate_policy(str(MODEL_OUT), "stress", "CandC-SAC-Reloaded")
+    # 4. Reload BEST saved .zip via SAC.load() and evaluate on Seed 100..129 (clean & stress)
+    print("\n--- 4. Reloaded BEST SAC Policy Evaluation (Seed 100..129) ---")
+    best_policy = SAC.load(str(BEST_MODEL_OUT), device="cpu")
+    rl_clean = evaluate_in_process(best_policy, "clean", "CandC-SAC-Best", env=shared_eval_env)
+    rl_stress = evaluate_in_process(best_policy, "stress", "CandC-SAC-Best", env=shared_eval_env)
 
     total_elapsed_s = time.perf_counter() - t0
     RESULTS_OUT.parent.mkdir(parents=True, exist_ok=True)
     out = {
-        "candidate": "C (S08+S14: 4-Step 6D Skill Parameter SAC + Soft-Drop)",
+        "candidate": "C-Final (S08+S14: 4-Step 6D Skill SAC + Optimal reward.py + 2-Stage Curriculum)",
         "device": device,
         "device_name": dev_name,
         "n_envs": n_envs,
-        "total_timesteps": total_timesteps,
+        "stage1_steps": stage1_steps,
+        "stage2_steps": stage2_steps,
+        "total_timesteps": stage1_steps + stage2_steps,
         "train_elapsed_s": train_elapsed_s,
         "total_elapsed_s": total_elapsed_s,
         "dev_seeds": DEV_SEEDS,
-        "model_path": str(MODEL_OUT),
+        "best_checkpoint": {
+            "path": str(BEST_MODEL_OUT),
+            "stage": best_state["stage"],
+            "step": best_state["step"],
+            "score": list(best_state["score"]),
+        },
+        "eval_history": best_state["history"],
         "evaluations": {
             "baseline_clean": {k: v for k, v in base_clean.items() if k != "trials"},
             "baseline_stress": {k: v for k, v in base_stress.items() if k != "trials"},
@@ -219,7 +304,7 @@ def main() -> None:
         "rl_stress_trials": rl_stress["trials"],
     }
     RESULTS_OUT.write_text(json.dumps(out, indent=2), encoding="utf-8")
-    print(f"\nTotal elapsed: {total_elapsed_s:.1f}s | Saved: {RESULTS_OUT}")
+    print(f"\nTotal elapsed: {total_elapsed_s:.1f}s | Saved: {RESULTS_OUT}", flush=True)
 
 
 if __name__ == "__main__":

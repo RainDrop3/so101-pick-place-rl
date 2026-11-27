@@ -33,6 +33,7 @@ from .kinematics_6d import (
     min_jerk,
     yaw_mod_90,
 )
+from .reward import compute_skill_step_reward
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL_PATH = REPO_ROOT / "models" / "pick_place_scene.xml"
@@ -226,8 +227,10 @@ class PickPlaceSkill6DEnv(gym.Env):
         linear_grip: bool = False,
         check_monitor: bool = False,
         check_collision: bool = True,
-    ) -> None:
+        track_cube_speed: bool = False,
+    ) -> float:
         n_steps = max(1, int(round(duration_s / self.model.opt.timestep)))
+        peak_speed = 0.0
         for k in range(1, n_steps + 1):
             u = k / n_steps
             s_arm = min_jerk(u)
@@ -238,6 +241,10 @@ class PickPlaceSkill6DEnv(gym.Env):
             self._apply_ctrl_with_latency(q_t)
             mujoco.mj_step(self.model, self.data)
 
+            if track_cube_speed and (k % 5 == 0 or k == n_steps):
+                spd = self.mon.cube_speed(self.data)
+                if spd > peak_speed:
+                    peak_speed = spd
             if check_collision and (k % 10 == 0 or k == n_steps):
                 c = self.mon.contacts(self.data)
                 if c["robot_obstacle"]:
@@ -248,6 +255,7 @@ class PickPlaceSkill6DEnv(gym.Env):
                 mc = self.mon.min_monitor_clearance_mm(self.data)
                 if mc < self._min_mon_clear_mm:
                     self._min_mon_clear_mm = mc
+        return peak_speed
 
     # ------------------------------------------------------------------- reset
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None):
@@ -320,20 +328,20 @@ class PickPlaceSkill6DEnv(gym.Env):
     # -------------------------------------------------------------------- step
     def step(self, action: np.ndarray):
         a = np.clip(np.asarray(action, dtype=np.float64).reshape(6), -1.0, 1.0)
-        # Small L2 action regularization prevents drift on noisy DR dims and maximizes real-robot smoothness
-        reward = -0.15 * float(np.mean(a * a))
+        reward = 0.0
+        reward_terms: dict[str, float] = {}
         terminated = False
         truncated = False
         info: dict[str, Any] = {}
 
         if self._phase == 0:
             # --- STEP 0: 6D Pick Pose & Open Width ---
-            dx_pick = float(a[0] * 0.012)
-            dy_pick = float(a[1] * 0.012)
-            dz_pick = float(a[2] * 0.004)
-            pitch_tgt = float(np.clip(75.0 + a[3] * 8.0, 62.0, 82.0))
-            droll_pick = float(np.radians(a[4] * 12.0))
-            g_open = float(0.50 + a[5] * 0.10)  # [0.40, 0.60] rad
+            dx_pick = float(a[0] * 0.008)               # [-8, +8] mm
+            dy_pick = float(a[1] * 0.008)               # [-8, +8] mm
+            dz_pick = float(a[2] * 0.003)               # [-3, +3] mm
+            pitch_tgt = float(np.clip(75.0 + a[3] * 6.0, 68.0, 81.0))
+            droll_pick = float(np.radians(a[4] * 10.0))
+            g_open = float(0.51 + a[5] * 0.07)          # [0.44, 0.58] rad
 
             obs_xyz = np.array([
                 self._latched_xy[0] + dx_pick,
@@ -361,10 +369,13 @@ class PickPlaceSkill6DEnv(gym.Env):
                 grasp_tcp = tcp_t
 
             if q_grasp5 is None:
-                reward -= 5.0
+                reward, reward_terms = compute_skill_step_reward(
+                    phase=0, action=a, metrics={"ik_ok": False}
+                )
                 terminated = True
                 info = self._final_info(success=False, margin_mm=-99.0, final_ym90=45.0)
-                return self._build_obs(), float(reward * 0.2), terminated, truncated, info
+                info["reward_terms"] = reward_terms
+                return self._build_obs(), float(reward), terminated, truncated, info
 
             self._pick_pitch_deg = p_cur
             self._pick_q4 = float(q_grasp5[4])
@@ -392,34 +403,42 @@ class PickPlaceSkill6DEnv(gym.Env):
             )
             if dist_eef_cube <= 0.035:
                 self._funnel["reach"] = True
-                reward += 1.0
-            reward -= 0.08 * min(self._pre_grasp_push_mm, 25.0)
-            if self._any_abnormal_col:
-                reward -= 2.0
 
+            reward, reward_terms = compute_skill_step_reward(
+                phase=0,
+                action=a,
+                metrics={
+                    "ik_ok": True,
+                    "dist_eef_cube_m": dist_eef_cube,
+                    "pre_grasp_push_mm": self._pre_grasp_push_mm,
+                    "abnormal_collision": self._any_abnormal_col,
+                },
+            )
             self._phase = 1
             self._update_vision_observation()
 
         elif self._phase == 1:
             # --- STEP 1: Continuous Gripper Close & Vertical Lift ---
             g_close = float(0.05 + a[0] * 0.05)         # [0.00, 0.10] rad
-            close_dur = float(0.35 + a[1] * 0.20)       # [0.15, 0.55] s
-            lift_dz = float(0.060 + a[2] * 0.015)       # [45, 75] mm
-            lift_dx = float(a[3] * 0.006)
-            lift_dy = float(a[4] * 0.006)
-            lift_dur = float(0.50 + a[5] * 0.15)        # [0.35, 0.65] s
+            close_dur = float(0.35 + a[1] * 0.15)       # [0.20, 0.50] s
+            lift_dz = float(0.062 + a[2] * 0.012)       # [50, 74] mm
+            lift_dx = float(a[3] * 0.004)
+            lift_dy = float(a[4] * 0.004)
+            lift_dur = float(0.50 + a[5] * 0.10)        # [0.40, 0.60] s
             self._g_close_cmd = g_close
 
             q_start = self._q_cmd.copy()
             q_closed = q_start.copy()
             q_closed[5] = g_close
-            self._step_min_jerk(q_start, q_closed, close_dur, linear_grip=True)
+            peak_spd = self._step_min_jerk(
+                q_start, q_closed, close_dur, linear_grip=True, track_cube_speed=True
+            )
             self._step_min_jerk(q_closed, q_closed, 0.15, linear_grip=True)
 
             c_close = self.mon.contacts(self.data)
-            if c_close["fixed"] and c_close["moving"]:
+            both_close = bool(c_close["fixed"] and c_close["moving"])
+            if both_close:
                 self._funnel["grasp"] = True
-                reward += 2.0
 
             lift_tcp = self._grasp_tcp + np.array([lift_dx, lift_dy, lift_dz])
             q_lift5, _ = self.ik.solve_with_pitch_clamp(lift_tcp, self._pick_pitch_deg, self._pick_q4)
@@ -431,34 +450,44 @@ class PickPlaceSkill6DEnv(gym.Env):
 
             c_lift = self.mon.contacts(self.data)
             lift_h = self.mon.cube_bottom_above_surface(self.data)
-            if c_lift["fixed"] and c_lift["moving"] and lift_h >= 0.025:
+            lifted_ok = bool(c_lift["fixed"] and c_lift["moving"] and lift_h >= 0.025)
+
+            reward, reward_terms = compute_skill_step_reward(
+                phase=1,
+                action=a,
+                metrics={
+                    "both_jaws_after_close": both_close,
+                    "lifted_25mm": lifted_ok,
+                    "peak_close_speed_mps": peak_spd,
+                    "abnormal_collision": self._any_abnormal_col,
+                },
+            )
+            if lifted_ok:
                 self._has_lifted = True
                 self._funnel["lift"] = True
-                reward += 3.0
             else:
-                reward -= 3.0
                 terminated = True
                 info = self._final_info(success=False, margin_mm=-99.0, final_ym90=45.0)
-                return self._build_obs(), float(reward * 0.2), terminated, truncated, info
+                info["reward_terms"] = reward_terms
+                return self._build_obs(), float(reward), terminated, truncated, info
 
             self._phase = 2
             self._update_vision_observation()
 
         elif self._phase == 2:
             # --- STEP 2: 6D Transport (pitch 75->50, roll derot) & Lower to Soft-Drop Height ---
-            # 100% Sim-to-Real: uses pure FK held-cube nominal geometry (zero privileged cube_pos)
-            dx_place = float(-0.006 + a[0] * 0.014)     # [-20, +8] mm around X=0.390
-            dy_place = float(a[1] * 0.012)              # [-12, +12] mm around Y=0.000
-            z_clear = float(0.009 + a[2] * 0.006)       # [3, 15] mm above floor
-            pitch_place_tgt = float(50.0 + a[3] * 6.0)  # [44, 56] deg
-            droll_place = float(np.radians(a[4] * 12.0))
-            trans_dur = float(0.85 + a[5] * 0.25)       # [0.60, 1.10] s
+            # 100% Sim-to-Real: pure FK held-cube nominal geometry (zero privileged cube_pos)
+            dx_place = float(-0.006 + a[0] * 0.008)     # [-14, +2] mm around X=0.390
+            dy_place = float(a[1] * 0.008)              # [-8, +8] mm around Y=0.000
+            z_clear = float(0.009 + a[2] * 0.005)       # [4, 14] mm above floor
+            pitch_place_tgt = float(50.5 + a[3] * 4.5)  # [46, 55] deg
+            droll_place = float(np.radians(a[4] * 10.0))
+            trans_dur = float(0.85 + a[5] * 0.20)       # [0.65, 1.05] s
 
             q0_p_est = float(-np.arctan2(TARGET_XY[1] - self.ik.p_pan[1], TARGET_XY[0] - self.ik.p_pan[0]))
             q4_place = self.ik.roll_for_closing_yaw(q0_p_est, np.radians(pitch_place_tgt), droll_place)
             c_place = self.ik.closing_axis_world(q0_p_est, np.radians(pitch_place_tgt), q4_place)
 
-            # High transport waypoint above (0.390 + dx_place, dy_place)
             high_cube = np.array([TARGET_XY[0] + dx_place, TARGET_XY[1] + dy_place, SURFACE_Z + CUBE_HALF + 0.055])
             high_tcp = high_cube - 0.0130 * c_place
             q_high5, pitch_high = self.ik.solve_with_pitch_clamp(high_tcp, pitch_place_tgt, q4_place)
@@ -467,13 +496,10 @@ class PickPlaceSkill6DEnv(gym.Env):
                 pitch_high = pitch_place_tgt
             q_high = np.concatenate([q_high5, [self._g_close_cmd]])
 
-            # Smooth 2-segment transport
             q_mid = 0.5 * (self._q_cmd + q_high)
             self._step_min_jerk(self._q_cmd, q_mid, 0.5 * trans_dur, check_monitor=True)
             self._step_min_jerk(q_mid, q_high, 0.5 * trans_dur, check_monitor=True)
 
-            # Lower to soft-drop clearance height (accounting for cube tilt at pitch_high)
-            # Cube held at pitch_high has lowest corner ~CUBE_HALF * (cos(tilt) + sin(tilt)) below center
             tilt_rad = abs(np.radians(self._pick_pitch_deg - pitch_high))
             half_vert = CUBE_HALF * (np.cos(tilt_rad) + np.sin(tilt_rad))
             place_cube = np.array([
@@ -500,25 +526,32 @@ class PickPlaceSkill6DEnv(gym.Env):
 
             c_tr = self.mon.contacts(self.data)
             cube_xy = self.data.xpos[self.mon.cube_bid][:2]
-            if c_tr["fixed"] and c_tr["moving"] and np.linalg.norm(cube_xy - TARGET_XY) <= 0.030:
+            dist_tgt = float(np.linalg.norm(cube_xy - TARGET_XY))
+            both_tr = bool(c_tr["fixed"] and c_tr["moving"])
+            if both_tr and dist_tgt <= 0.030:
                 self._funnel["transport"] = True
-                reward += 2.0
-            else:
-                reward -= 2.0
-            if self._min_mon_clear_mm < 15.0:
-                reward -= 2.0 * (15.0 - self._min_mon_clear_mm) / 15.0
 
+            reward, reward_terms = compute_skill_step_reward(
+                phase=2,
+                action=a,
+                metrics={
+                    "both_jaws_after_transport": both_tr,
+                    "dist_cube_target_xy_m": dist_tgt,
+                    "min_monitor_clear_mm": self._min_mon_clear_mm,
+                    "abnormal_collision": self._any_abnormal_col,
+                },
+            )
             self._phase = 3
             self._update_vision_observation()
 
         elif self._phase == 3:
             # --- STEP 3: Soft-Drop Micro-Open, Retreat & Strict 2.0s Hold Evaluation ---
-            g_rel = float(0.30 + a[0] * 0.10)            # [0.20, 0.40] rad
-            open_dur = float(0.10 + a[1] * 0.06)         # [0.04, 0.16] s
-            ret_neg_a = float(0.055 + a[2] * 0.025)      # [30, 80] mm along -a
-            ret_up_z = float(0.025 + a[3] * 0.025)       # [0, 50] mm along +Z
-            ret_dur = float(0.35 + a[4] * 0.12)          # [0.23, 0.47] s
-            wait_s = float((a[5] + 1.0) * 0.04)          # [0.00, 0.08] s
+            g_rel = float(0.30 + a[0] * 0.08)            # [0.22, 0.38] rad
+            open_dur = float(0.10 + a[1] * 0.05)         # [0.05, 0.15] s
+            ret_neg_a = float(0.060 + a[2] * 0.020)      # [40, 80] mm along -a
+            ret_up_z = float(0.028 + a[3] * 0.017)       # [11, 45] mm along +Z
+            ret_dur = float(0.35 + a[4] * 0.10)          # [0.25, 0.45] s
+            wait_s = float((a[5] + 1.0) * 0.03)          # [0.00, 0.06] s
 
             q_start = self._q_cmd.copy()
             q_open = q_start.copy()
@@ -540,7 +573,7 @@ class PickPlaceSkill6DEnv(gym.Env):
             frame_skip = 25  # 0.05 s per step
             hold_steps = 0
             max_hold_steps = 0
-            for _ in range(56):  # up to 2.80 s (settle + 2.0 s hold)
+            for _ in range(56):
                 robot_any = False
                 for _ in range(frame_skip):
                     self._apply_ctrl_with_latency(q_ret)
@@ -570,26 +603,32 @@ class PickPlaceSkill6DEnv(gym.Env):
                     hold_steps = 0
 
             final_margin_mm = self.mon.target_margin_mm(self.data)
-            final_abs_ym90 = abs(float(np.degrees(yaw_mod_90(self.mon.cube_yaw(self.data)))))
+            final_yaw_rad = self.mon.cube_yaw(self.data)
+            final_abs_ym90 = abs(float(np.degrees(yaw_mod_90(final_yaw_rad))))
             within_time = float(self.data.time) <= 30.0
             success = bool(max_hold_steps >= 41 and within_time)
             if success:
                 self._funnel["hold2s"] = True
 
-            # Terminal reward: success + boundary margin + yaw alignment + safety + time efficiency
-            if success:
-                reward += 15.0
-            reward += 0.8 * float(np.clip(final_margin_mm, -15.0, 12.5))
-            reward -= 0.10 * final_abs_ym90
-            if self._any_abnormal_col or self._monitor_hit:
-                reward -= 5.0
-            reward -= 0.08 * float(self.data.time)
-
+            reward, reward_terms = compute_skill_step_reward(
+                phase=3,
+                action=a,
+                metrics={
+                    "is_success": success,
+                    "margin_mm": final_margin_mm,
+                    "final_yaw_rad": final_yaw_rad,
+                    "elapsed_time_s": float(self.data.time),
+                    "min_monitor_clear_mm": self._min_mon_clear_mm,
+                    "abnormal_collision": self._any_abnormal_col,
+                    "monitor_hit": self._monitor_hit,
+                },
+            )
             terminated = True
             self._phase = 4
             info = self._final_info(success=success, margin_mm=final_margin_mm, final_ym90=final_abs_ym90)
+            info["reward_terms"] = reward_terms
 
-        return self._build_obs(), float(reward * 0.2), terminated, truncated, info
+        return self._build_obs(), float(reward), terminated, truncated, info
 
     def _final_info(self, *, success: bool, margin_mm: float, final_ym90: float) -> dict[str, Any]:
         return {
