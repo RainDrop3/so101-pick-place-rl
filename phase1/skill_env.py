@@ -48,10 +48,25 @@ class DRConfig:
     friction_scale_range: tuple[float, float] = (1.0, 1.0)
     mass_scale_range: tuple[float, float] = (1.0, 1.0)
     latency_ms_range: tuple[float, float] = (0.0, 0.0)
+    joint_zero_error_deg: float = 0.0  # Episode-level uniform [-deg, +deg] bias on arm joints 0..4
 
     @staticmethod
     def clean() -> "DRConfig":
         return DRConfig(enabled=False)
+
+    @staticmethod
+    def half_train_dr() -> "DRConfig":
+        """50% strength DR for 3-stage gradual curriculum."""
+        return DRConfig(
+            enabled=True,
+            xy_bias_mm=2.5,
+            xy_jitter_mm=0.5,
+            yaw_noise_deg=5.0,
+            friction_scale_range=(0.85, 1.15),
+            mass_scale_range=(0.90, 1.10),
+            latency_ms_range=(0.0, 25.0),
+            joint_zero_error_deg=0.0,
+        )
 
     @staticmethod
     def train_dr() -> "DRConfig":
@@ -63,11 +78,12 @@ class DRConfig:
             friction_scale_range=(0.70, 1.30),
             mass_scale_range=(0.80, 1.20),
             latency_ms_range=(0.0, 50.0),
+            joint_zero_error_deg=0.0,
         )
 
     @staticmethod
     def stress_eval() -> "DRConfig":
-        """Exact Sim-to-Real stress test from docs/6dof_design_space_exploration.md."""
+        """Standard-Stress benchmark (+-5 mm XY, 1 mm jitter, +-10 deg yaw, +-30% fric, +-10% mass, 50 ms)."""
         return DRConfig(
             enabled=True,
             xy_bias_mm=5.0,
@@ -76,6 +92,21 @@ class DRConfig:
             friction_scale_range=(0.70, 1.30),
             mass_scale_range=(0.90, 1.10),
             latency_ms_range=(50.0, 50.0),
+            joint_zero_error_deg=0.0,
+        )
+
+    @staticmethod
+    def hard_stress_eval() -> "DRConfig":
+        """Hard-Stress benchmark (+-7 mm XY, 1.5 mm jitter, +-15 deg yaw, +-40% fric, +-15% mass, 80 ms, +-1.0 deg joint zero error)."""
+        return DRConfig(
+            enabled=True,
+            xy_bias_mm=7.0,
+            xy_jitter_mm=1.5,
+            yaw_noise_deg=15.0,
+            friction_scale_range=(0.60, 1.40),
+            mass_scale_range=(0.85, 1.15),
+            latency_ms_range=(80.0, 80.0),
+            joint_zero_error_deg=1.0,
         )
 
 
@@ -90,11 +121,13 @@ class PickPlaceSkill6DEnv(gym.Env):
         model_path: Optional[str | Path] = None,
         dr_config: Optional[DRConfig] = None,
         train_seed_offset: int = 1000,
+        asymmetric: bool = False,
     ) -> None:
         super().__init__()
         self.model_path = Path(model_path or DEFAULT_MODEL_PATH).resolve()
         self.dr = dr_config or DRConfig.clean()
         self.train_seed_offset = int(train_seed_offset)
+        self.asymmetric = bool(asymmetric)
 
         self.model = mujoco.MjModel.from_xml_path(str(self.model_path))
         self.data = mujoco.MjData(self.model)
@@ -110,7 +143,13 @@ class PickPlaceSkill6DEnv(gym.Env):
         self._q_ready = np.concatenate([q_r5, [0.50]])
 
         self.action_space = spaces.Box(-1.0, 1.0, shape=(6,), dtype=np.float32)
-        self.observation_space = spaces.Box(-1.0, 1.0, shape=(24,), dtype=np.float32)
+        if self.asymmetric:
+            self.observation_space = spaces.Dict({
+                "actor": spaces.Box(-1.0, 1.0, shape=(24,), dtype=np.float32),
+                "critic": spaces.Box(-1.0, 1.0, shape=(33,), dtype=np.float32),
+            })
+        else:
+            self.observation_space = spaces.Box(-1.0, 1.0, shape=(24,), dtype=np.float32)
 
         self._rng = np.random.default_rng(self.train_seed_offset)
         self._dr_rng = np.random.default_rng(self.train_seed_offset + 7)
@@ -123,6 +162,10 @@ class PickPlaceSkill6DEnv(gym.Env):
         self._delay_steps = 0
         self._xy_bias = np.zeros(2, dtype=np.float64)
         self._yaw_bias = 0.0
+        self._joint_zero_bias = np.zeros(6, dtype=np.float64)
+        self._friction_scale = 1.0
+        self._mass_scale = 1.0
+        self._latency_ms = 0.0
         self._latched_xy = np.array([0.30, 0.0], dtype=np.float64)
         self._latched_yaw = 0.0
         self._is_latched = False
@@ -170,8 +213,8 @@ class PickPlaceSkill6DEnv(gym.Env):
         else:
             self._is_latched = True
 
-    def _build_obs(self) -> np.ndarray:
-        q = self.data.qpos[self.ik.qadrs]
+    def _build_actor_obs(self) -> np.ndarray:
+        q = self.data.qpos[self.ik.qadrs] - self._joint_zero_bias
         lo, hi = self.ik.ranges[:, 0], self.ik.ranges[:, 1]
         q_norm = 2.0 * (q - lo) / np.maximum(hi - lo, 1e-9) - 1.0
 
@@ -205,13 +248,44 @@ class PickPlaceSkill6DEnv(gym.Env):
         ])
         return np.clip(obs, -1.0, 1.0).astype(np.float32)
 
+    def _build_privileged_obs(self) -> np.ndarray:
+        """9D simulator privileged state (strictly Critic-only in Asymmetric AC):
+        [gt_cube_xy_err(2), gt_cube_z(1), xy_bias(2), yaw_bias(1), friction_scale(1), mass_scale(1), delay_norm(1)]
+        """
+        gt_xy = self.data.xpos[self.mon.cube_bid][:2]
+        gt_z = float(self.data.xpos[self.mon.cube_bid][2])
+        gt_cube_xy_err = np.clip((gt_xy - TARGET_XY) / 0.20, -1.0, 1.0)
+        gt_cube_z = float(np.clip((gt_z - SURFACE_Z) / 0.15 * 2.0 - 1.0, -1.0, 1.0))
+        xy_bias_norm = np.clip(self._xy_bias / 0.008, -1.0, 1.0)
+        yaw_bias_norm = float(np.clip(self._yaw_bias / np.radians(15.0), -1.0, 1.0))
+        fric_norm = float(np.clip((self._friction_scale - 1.0) / 0.40, -1.0, 1.0))
+        mass_norm = float(np.clip((self._mass_scale - 1.0) / 0.20, -1.0, 1.0))
+        delay_norm = float(np.clip(self._latency_ms / 80.0 * 2.0 - 1.0, -1.0, 1.0))
+        priv = np.concatenate([
+            gt_cube_xy_err,
+            [gt_cube_z],
+            xy_bias_norm,
+            [yaw_bias_norm, fric_norm, mass_norm, delay_norm],
+        ])
+        return np.clip(priv, -1.0, 1.0).astype(np.float32)
+
+    def _build_obs(self) -> np.ndarray | dict[str, np.ndarray]:
+        actor_obs = self._build_actor_obs()
+        if not self.asymmetric:
+            return actor_obs
+        critic_obs = np.concatenate([actor_obs, self._build_privileged_obs()]).astype(np.float32)
+        return {"actor": actor_obs, "critic": critic_obs}
+
     # ------------------------------------------------------- low-level control
     def _apply_ctrl_with_latency(self, q_target: np.ndarray) -> None:
         self._q_cmd = q_target.copy()
+        q_phys = np.clip(
+            q_target + self._joint_zero_bias, self.ik.ranges[:, 0], self.ik.ranges[:, 1]
+        )
         if self._delay_steps <= 0:
-            self.data.ctrl[self.ik.act_ids] = q_target
+            self.data.ctrl[self.ik.act_ids] = q_phys
         else:
-            self._cmd_queue.append(q_target.copy())
+            self._cmd_queue.append(q_phys.copy())
             if len(self._cmd_queue) > self._delay_steps:
                 delayed = self._cmd_queue.popleft()
                 self.data.ctrl[self.ik.act_ids] = delayed
@@ -278,10 +352,16 @@ class PickPlaceSkill6DEnv(gym.Env):
         self._xy_bias = np.zeros(2, dtype=np.float64)
         self._yaw_bias = 0.0
         self._delay_steps = 0
+        self._joint_zero_bias = np.zeros(6, dtype=np.float64)
+        self._friction_scale = 1.0
+        self._mass_scale = 1.0
+        self._latency_ms = 0.0
 
         if self.dr.enabled:
             f_scale = float(self._dr_rng.uniform(*self.dr.friction_scale_range))
             m_scale = float(self._dr_rng.uniform(*self.dr.mass_scale_range))
+            self._friction_scale = f_scale
+            self._mass_scale = m_scale
             self.model.geom_friction[self.mon.cube_gid, 0] = self._default_cube_friction[0] * f_scale
             self.model.body_mass[self.mon.cube_bid] = self._default_cube_mass * m_scale
             if self.dr.xy_bias_mm > 0.0:
@@ -293,7 +373,14 @@ class PickPlaceSkill6DEnv(gym.Env):
                     np.radians(self._dr_rng.uniform(-self.dr.yaw_noise_deg, self.dr.yaw_noise_deg))
                 )
             lat_ms = float(self._dr_rng.uniform(*self.dr.latency_ms_range))
+            self._latency_ms = lat_ms
             self._delay_steps = int(round((lat_ms * 1e-3) / self.model.opt.timestep))
+            if self.dr.joint_zero_error_deg > 0.0:
+                self._joint_zero_bias[:5] = np.radians(
+                    self._dr_rng.uniform(
+                        -self.dr.joint_zero_error_deg, self.dr.joint_zero_error_deg, size=5
+                    )
+                )
 
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[self.ik.qadrs] = self._q_ready
