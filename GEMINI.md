@@ -2,7 +2,7 @@
 
 > 이 문서는 다음 세션에서도 현재 프로젝트 진행 현황, 실측 결과, Worktree/브랜치 구조, `TERM_PROJECT.pdf` 규정을 즉시 파악하기 위한 프로젝트 컨텍스트(Rule)입니다.
 > **최종 갱신일**: 2026-11-28
-> **현재 상태 요약**: **Phase 0~2 학습·최적화**, **최종 제출 브랜치 패키징(`release/6dof-final`, `release/6dof-cpu`) 및 공식 `Seed 0~9` `10/10` 무편집 영상 녹화**, **6-Gate 6,258회 순수 CPU 정책 완벽성 검증(`S등급` 확정)**, 그리고 **수업 전체 자료(`docs/lecture` Week 1~12) 기반 실물 아키텍처 분석**까지 완료. 남은 핵심 과제는 **① 실물 ROS 2 추론·비전·캘리브레이션 파이프라인 구현 및 410호 실습실 SO-101 연동(30점)** → **② 최종 보고서 PDF 작성(40점)** → **③ 최종 제출물 3종 패키징**입니다.
+> **현재 상태 요약**: **Phase 0~2 학습·최적화**, **최종 제출 브랜치 패키징(`release/6dof-final`, `release/6dof-cpu`) 및 공식 `Seed 0~9` `10/10` 무편집 영상 녹화**, **6-Gate 6,258회 순수 CPU 정책 완벽성 검증(`S등급` 확정)**, 그리고 **실물 SO-101 ROS 2 배포 파이프라인(`real_deploy/`, Python 3.10 ROS 2 Humble 호환 하드닝, PC 오프라인 4대 검증 100% 통과, `COMMANDS_QUICKREF.md`) 구현 및 `main` 머지**까지 완료. 남은 핵심 과제는 **① 410호 실습실 SO-101 현장 캘리브레이션·4회 모의시험(30점, 12/3~12/19)** → **② 최종 보고서 PDF 작성(40점)** → **③ 최종 제출물 3종 패키징**입니다.
 
 ---
 
@@ -94,14 +94,21 @@
   - **Gate 5 (7축 1,560회 + 5종 OOD 630회 = 2,190회)**: 100% 보장 안전 운용 한계 — XY 바이어스 `±11 mm`, 지터 `σ=3 mm`, yaw `±40°`, 마찰 `0.3~1.8×`(턱 단독 `0.4×`), 질량 `0.5~3.0×`, 지연 `200 ms`, 크기 `24~26 mm`, 토크 `≥ 55%`, 게인 `0.8~1.2×`, 바닥 `-2~+1 mm` (충돌 0%), 팔 영점 `±0.75°` (권장 `±0.5°`), 그리퍼 영점 `±1.5°` (`±3.0°`에서 `86.7%`).
   - **Gate 6 (실제 `top_view` EGL 비전 60회 & 공식 `Seed 0~9`)**: 명목 비전 **`30/30 (100%)`**, 조명 `±20%`+노이즈 `σ=8` 비전 **`30/30 (100%)`** (`cv2.MORPH_OPEN(3×3)` + 최대 컨투어 필수 확인), 공식 `Seed 0~9` **`10/10`** (`+9.24 mm`, min `+7.88 mm`, **GPU 공식 결과와 `0.00 mm` 완전 일치**).
 
+### 1.6 실물 ROS 2 배포 파이프라인 (`real_deploy/`, `feat/real-ros2-deploy` → `main` 머지 완료)
+- **구현 모듈**: `real_deploy/{homography_calib.py, hybrid_vision.py, policy_controller.py, ros2_node.py}`, `real_deploy/config/{real_deploy.yaml, homography.yaml}`, `real_deploy/scripts/{setup_ros2_py310_env.sh, preflight_ros2_check.py}`, `docs/{lab410_field_runbook.md, COMMANDS_QUICKREF.md}`.
+- **핵심 검증 결과 (`tests/test_real_deploy.py`, `tests/test_ros2_adapter.py`)**:
+  - 24D 관측 1:1 동치 `max_obs_diff = 0.0`, `max_act_diff = 0.0`.
+  - 16:9→4:3(`640×480`) 스트레치 호모그래피·컨투어 미터 선투영 `minAreaRect`: 평균 XY **`1.487 mm`**, 평균 `|yaw|` **`0.721°`**.
+  - PC 폐루프(`Seed 100~129`, 조명 `±20%`+노이즈 `σ=8`+지연 `50 ms`): **`arm_driver` `30/30 (100%, 9.15 s, +8.45 mm)`**, **`arm_io` `30/30 (100%, 22.11 s, +6.83 mm)`**, 충돌 `0`.
+  - 빈 그립 자율 재파지(Step 1 직전 큐브 `15 mm` 강제 이동): **3/3 통과** (`retries=1`, `13.9~16.1 s`, 2초 유지 성공).
+  - ROS 2 Humble(Python 3.10 + `numpy==1.26.4`) 크로스-파이썬 `load_policy_cpu()` 하드닝 및 Mock ROS 2 계약/워치독/`--dry-run` 테스트 전 항목 PASS.
+
 ---
 
-## 2. 다음 진행 단계 (실물 배포 및 최종 제출)
+## 2. 다음 진행 단계 (현장 실물 연동 및 최종 제출)
 
-1. **실물 ROS 2 배포 파이프라인 구현 및 410호 SO-101 연동 (배점 30점, 12/3~12/19)**:
-   - **PC(WSL2) ↔ Jetson ROS 2 추론 브리지 노드 작성**: `/real/joint_states`(또는 `/joint_states`) + `/top_cam` 구독 → `SAC.load("cand_c_phase2_best.zip")` + `predict_actor_only()` 24D 추론 → 6-DOF IK + 속도 제한 준수 `min_jerk` 궤적 → `/joint_targets` 발행.
-   - **실물 비전 & 16:9→4:3 스트레치 대응 호모그래피**: `top_camera_publisher`의 `640×480` 스트레치 영상에서 체커 교차점(빨간점 `(0.270, 0.000)` 기준) 호모그래피 캘리브레이션 + **YOLO Pose(ROI 검출) + ROI 내 HSV/`MORPH_OPEN`/`minAreaRect` → 호모그래피 투영 기반 `(x, y, yaw)` 추출** 및 `d_xy ≥ 90 mm & area ≥ 200 px` 래칭.
-   - **현장 캘리브레이션 & 안전 복구 루프**: Week 9 `real_sim_comparator`로 실제 서보 응답·지연 측정 및 `joints.yaml`의 `zero_offset_rad` 보정(`팔 ±0.5°`, `그리퍼 ±1.5°` 이내) + Step 1 직후 그리퍼 엔코더/탑뷰로 빈 그립 감지 시 `ready` 복귀 자율 재파지 루프 추가 (`관측·제어 대응` 2/2점 확보).
+1. **410호 실습실 SO-101 현장 캘리브레이션 및 모의시험 (배점 30점, 12/3~12/19)**:
+   - `setup_ros2_py310_env.sh` + `preflight_ros2_check.py` → Week 9 `real_sim_comparator` 영점(`팔 ±0.5°`, `그리퍼 ±1.5°`) 보정 → 체커 9점 호모그래피(`< 2.0 mm`) → `--dry-run` → `--real --driver arm_io` 저속 1회 → 빈 그립 재파지 → 4회 연속 모의시험 (`docs/COMMANDS_QUICKREF.md`, `docs/lab410_field_runbook.md` 참조).
    - *(선택)* 실물 테스트 중 서보 영점/그리퍼 오차(`±3°`)·바닥 편차(`+2 mm`)가 크면 확장 DR 파인튜닝(Phase 3) 후 6-Gate 비교 교체.
 2. **최종 보고서 PDF 작성 (배점 40점)**:
    - `Phase 0~2` + `6-Gate S등급 검증(Prior vs SAC 순이득 포함)` + `실물 연동/문제 해결 기록` + 팀 정보(분반·배정 색상·기여표) 반영.
@@ -113,7 +120,7 @@
 ## 3. Git Worktree 및 브랜치 현황
 
 ```text
-/home/yangys/emb                        c7ac817 [test1]                 # 메인 저장소 (4D 원본 유지, 무오염)
+/home/yangys/emb                        HEAD [main]                     # 메인 통합 브랜치 (Phase 0~2 + CPU 6-Gate S등급 + real_deploy 통합 완료)
 /home/yangys/emb_wt/probe-0a            39f4899 [exp/phase0-probe-a]    # Phase 0-A: pitch & wrist_roll 파지
 /home/yangys/emb_wt/probe-0b            399eb47 [exp/phase0-probe-b]    # Phase 0-B: 연속 그리퍼 & 소프트-드롭
 /home/yangys/emb_wt/probe-0c            30b0225 [exp/phase0-probe-c]    # Phase 0-C: top_view EGL 가림 & yaw 오차
@@ -127,6 +134,7 @@
 /home/yangys/emb_wt/phase2-summary      6427fe8 [exp/phase2-summary]    # Phase 2 통합: Asymmetric LayerNorm SAC 3-Seed + cand_c_phase2_best.zip
 /home/yangys/emb_wt/release-6dof-final  6ccc634 [release/6dof-final]    # 최종 제출 패키징 (GPU/공식 Seed 0~9 10/10 + 영상)
 /home/yangys/emb_wt/release-6dof-cpu    3360d2e [release/6dof-cpu]      # 100% CPU 휴대용 최종 브랜치 (week12/.venv, 6-Gate S등급)
+/home/yangys/emb_wt/real-ros2-deploy    262c6c0 [feat/real-ros2-deploy] # 실물 ROS 2 배포 파이프라인 + Python 3.10 호환 + QuickRef (main 머지 완료)
 ```
 
 ### 절대 준수 제약 (전 세션 공통)

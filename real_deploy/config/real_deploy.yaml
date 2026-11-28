@@ -1,0 +1,83 @@
+# SO-101 6-DOF RL 실물 ROS 2 배포 통합 설정 파일
+# - 정책 모델: models_rl/cand_c_phase2_best.zip (Asymmetric LayerNorm SAC, 24D Actor 전용)
+# - 호환 드라이버: arm_io (Week 9) / arm_driver (Week 6)
+
+policy:
+  model_path: "models_rl/cand_c_phase2_best.zip"
+  model_xml_path: "models/pick_place_scene.xml"
+  verify_actor_isolation_on_start: true
+
+driver:
+  default: "arm_io"  # 현장 초기 안전 검증은 arm_io, 고속 동작 시 arm_driver 또는 arm_io max_vel 상향
+  profiles:
+    arm_io:
+      joint_state_topic: "/real/joint_states"
+      joint_target_topic: "/joint_targets"
+      torque_service: "/robot/set_torque"
+      publish_hz: 20.0
+      control_hz: 30.0
+      # Week 9 joints.yaml 기본 속도 제한 (rad/s)
+      max_vel_rad_s: [0.35, 0.35, 0.35, 0.45, 0.55, 0.60]
+    arm_driver:
+      joint_state_topic: "/joint_states"
+      joint_target_topic: "/joint_targets"
+      torque_topic: "/safety/torque_enable"
+      publish_hz: 50.0
+      control_hz: 50.0
+      command_timeout_ms: 300.0
+      # Week 6 joints.yaml 기본 속도 제한 (rad/s)
+      max_vel_rad_s: [1.0, 1.0, 1.0, 1.5, 2.0, 2.0]
+
+controller:
+  vel_safety_factor: 0.85       # min-jerk 피크속도를 max_vel의 85% 이내로 유지
+  surface_z_offset_m: 0.0       # 현장 작업판 Z 편차 보정 (Gate 5 안전 범위: -0.002 ~ +0.001 m)
+  time_budget_s: 30.0           # Advanced 규정 30.0초 상한
+  hold_duration_s: 2.0          # 목표 정사각형 내부 2.0초 유지
+  dry_run: false
+
+safety:
+  min_monitor_clearance_mm: 15.0  # monitor_collision 최소 여유 (mm)
+  comm_timeout_s: 0.5             # 관절 상태 수신 두절 감시 타임아웃 (s)
+  recommended_arm_zero_err_deg: 0.5
+  recommended_gripper_zero_err_deg: 1.5
+
+empty_grip:
+  use_encoder: true
+  empty_grip_tol_rad: 0.015       # 실물 STS3215 기준 (q_meas[5] < g_close_cmd + tol 이면 빈 그립)
+  sim_empty_grip_tol_rad: 0.00004 # MuJoCo 루프백(고강성 PD) 전용 기준
+  use_vision: true
+  spawn_residual_min_area_px: 200.0
+  max_retries: 2
+  max_retry_elapsed_s: 20.0       # 경과 20초 미만일 때만 자율 재파지 허용
+
+vision:
+  mode: "hybrid"                  # hybrid (권장: YOLO ROI + HSV) | hsv_only (백업) | sim_mock
+  fallback_to_hsv: true           # hybrid 모드에서 YOLO 미검출 시 작업판 HSV 백업 사용
+  top_cam_topic: "/top_cam"
+  yolo_class_name: "cube1"        # Week 7 /vision/<class>/{detected,bbox,confidence}
+  homography_path: "real_deploy/config/homography.yaml"
+  color: "green"                  # 조별 배정 큐브 색상: green | blue | red | yellow | orange
+  roi_pad_px: 14
+  min_contour_area_px: 80.0
+  latch_min_dxy_m: 0.090          # Probe 0-C 비차폐 기준 (90 mm)
+  latch_min_area_px: 200.0        # Probe 0-C 최소 면적 기준 (200 px)
+  multiframe_n: 5                 # ready 자세 다중 프레임 중앙값 필터 개수
+  cube_height_offset_m: 0.015     # 큐브 높이 시차 보정 (m)
+  hsv_presets:
+    green:
+      - lower: [35, 60, 40]
+        upper: [85, 255, 255]
+    blue:
+      - lower: [95, 70, 45]
+        upper: [132, 255, 255]
+    red:
+      - lower: [0, 80, 50]
+        upper: [10, 255, 255]
+      - lower: [170, 80, 50]
+        upper: [179, 255, 255]
+    yellow:
+      - lower: [18, 80, 60]
+        upper: [35, 255, 255]
+    orange:
+      - lower: [8, 90, 60]
+        upper: [22, 255, 255]
