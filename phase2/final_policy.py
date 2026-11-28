@@ -126,16 +126,27 @@ class AsymmetricLayerNormSACPolicy(MultiInputPolicy):
 
 
 def load_policy_cpu(model_path: str | Any) -> Any:
-    """Load AsymmetricLayerNormSACPolicy purely on CPU across Python/NumPy/Torch versions."""
+    """Load AsymmetricLayerNormSACPolicy purely on CPU across Python 3.10-3.13 / NumPy / Torch versions."""
     from stable_baselines3 import SAC
+    from stable_baselines3.common.buffers import DictReplayBuffer
+    from stable_baselines3.common.type_aliases import TrainFreq, TrainFrequencyUnit
 
     th.set_num_threads(1)
+    obs_space = spaces.Dict({
+        "actor": spaces.Box(-1.0, 1.0, shape=(24,), dtype=np.float32),
+        "critic": spaces.Box(-1.0, 1.0, shape=(33,), dtype=np.float32),
+    })
+    act_space = spaces.Box(-1.0, 1.0, shape=(6,), dtype=np.float32)
     return SAC.load(
         str(model_path),
         device="cpu",
         custom_objects={
             "policy_class": AsymmetricLayerNormSACPolicy,
             "lr_schedule": lambda _: 0.0,
+            "observation_space": obs_space,
+            "action_space": act_space,
+            "replay_buffer_class": DictReplayBuffer,
+            "train_freq": TrainFreq(1, TrainFrequencyUnit.STEP),
         },
     )
 

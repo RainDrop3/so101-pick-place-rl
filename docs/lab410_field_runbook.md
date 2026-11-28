@@ -19,23 +19,35 @@
 
 ---
 
-## 1. PC(WSL2) ↔ Jetson 분산 ROS 2 통신 설정 (Week 4 & 9)
+## 1. PC(WSL2) ↔ Jetson 분산 ROS 2 통신 및 Python 3.10 환경 설정 (Week 4 & 9)
 
 ### 1.1 WSL2 네트워크 확인 (PC Windows 측)
 - `%USERPROFILE%\.wslconfig`에 `networkingMode=mirrored` 설정 확인.
 - PC와 Jetson이 **동일 410호 유선/무선 서브넷**에 연결되어 있는지 `ping <JETSON_IP>`로 확인.
 
-### 1.2 양쪽 터미널 공통 DDS 환경 변수 (반드시 일치!)
+### 1.2 PC Python 3.10 + ROS 2 Humble 단일 프로세스 환경 구축 (최초 1회)
+> **주의**: Ubuntu 22.04 ROS 2 Humble의 `rclpy`/`cv_bridge`는 **시스템 `/usr/bin/python3.10`**과 **NumPy 1.x (`numpy==1.26.4`)** ABI를 요구합니다. Conda/Miniforge(Python 3.12/3.13)가 활성화된 상태에서는 `rclpy`가 실패하므로 반드시 비활성화 후 아래 스크립트를 1회 실행하세요.
+```bash
+conda deactivate 2>/dev/null || true
+bash real_deploy/scripts/setup_ros2_py310_env.sh ~/ros2_rl_venv
+```
+
+### 1.3 양쪽 터미널 공통 DDS 환경 변수 & 사전 자가진단 (매 실행 전)
 `<TEAM_ID>`는 조 번호(1~99)로 치환한다.
 ```bash
+conda deactivate 2>/dev/null || true
+source /opt/ros/humble/setup.bash
+source ~/ros2_rl_venv/bin/activate
 export ROS_DOMAIN_ID=<TEAM_ID>
 export ROS_LOCALHOST_ONLY=0
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export OMP_NUM_THREADS=1
-source /opt/ros/humble/setup.bash
+
+# 사전 자가진단 (Python 3.10, NumPy<2, ROS 2+RL import, 정책 24D 격리, 라이브 토픽 일괄 확인)
+python3 real_deploy/scripts/preflight_ros2_check.py --driver arm_io
 ```
 
-### 1.3 토픽 연결 확인
+### 1.4 토픽 연결 확인
 ```bash
 # Jetson에서 arm_io + top_camera_publisher 실행 후 PC에서 확인:
 ros2 topic list
