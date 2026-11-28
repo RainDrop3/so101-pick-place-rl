@@ -1,0 +1,9 @@
+path: "C:/Users/yangys/Desktop/PNU/Class/3-2/emb/새 폴더/cube_checker_synthetic"
+train: images/train
+val: images/val
+kpt_shape: [1, 3]
+flip_idx: [0]
+names:
+  0: cube1
+  1: cube2
+  2: tip
