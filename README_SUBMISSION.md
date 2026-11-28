@@ -24,22 +24,36 @@
 
 ## 2. 실행 방법
 
+### ① 공식 최종 평가 (`Seed 0~9` 10회) + 제출용 1.0× 무편집 영상 녹화 (한 번에 실행)
 ```bash
-# 1) 빠른 스모크 체크 (Seed 100, Clean)
-OMP_NUM_THREADS=1 /home/yangys/miniforge3/envs/lerobot/bin/python evaluate_final.py --mode clean --seeds 100
+MUJOCO_GL=egl OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  /home/yangys/miniforge3/envs/lerobot/bin/python evaluate_final.py \
+  --official --record-video
+```
+- **자동 생성 파일 (`outputs/final_6dof/evaluation_official/`)**:
+  - `evaluation_summary.json` — 전체 성공률, 경계 마진 평균/최소, `|yaw|`, 충돌 횟수, `monitor` 여유, 24D Actor 격리 검증 결과
+  - `evaluation_episodes.csv` — 10회 각각의 회차 번호·Seed·시작 배치 `(x, y, yaw)`·성공 여부·종료 원인·소요 시간·마진·퍼널 단계
+  - `official_seed0_9.mp4` — `TERM_PROJECT.pdf` p.4 규정 준수 **1.0× 무배속·무편집 듀얼뷰(`front_view | top_view`)** MP4 (회차·Seed·경과시간 HUD + 마지막 10회 요약 화면 포함)
 
-# 2) 개발 검증셋 전체 3단계 벤치마크 (Seed 100..129)
+### ② 개발 검증셋 벤치마크 (`Seed 100~129`) / 빠른 스모크 체크
+```bash
+# 빠른 1회 스모크 체크 + 영상 테스트 (Seed 100, Clean)
+MUJOCO_GL=egl OMP_NUM_THREADS=1 /home/yangys/miniforge3/envs/lerobot/bin/python evaluate_final.py --mode clean --seeds 100 --record-video
+
+# 개발 검증셋 3단계 전체 벤치마크 (Clean / Standard-Stress / Hard-Stress)
 OMP_NUM_THREADS=1 /home/yangys/miniforge3/envs/lerobot/bin/python evaluate_final.py --mode all
+```
 
-# 3) 공식 최종 평가 (봉인된 Seed 0..9, Clean / DR OFF)
-OMP_NUM_THREADS=1 /home/yangys/miniforge3/envs/lerobot/bin/python evaluate_final.py --official
+### ③ 최종 제출용 소스코드 압축파일 패키징 (`TERM_PROJECT.pdf` 제출물 ①)
+```bash
+git archive --format=zip --prefix=so101_6dof_final/ -o ../so101_6dof_final_submission.zip HEAD
 ```
 
 ---
 
 ## 3. 주요 파일 구성
 - `models_rl/cand_c_phase2_best.zip` — 최종 우승 정책 모델 (`3.3 MB`)
-- `evaluate_final.py` — 최종 재로딩·24D 격리 검증·평가 스크립트
+- `evaluate_final.py` — 최종 재로딩·24D 격리 검증·`evaluation_summary.json`/`evaluation_episodes.csv` 출력·1.0× 듀얼뷰 영상 녹화 스크립트
 - `phase1/kinematics_6d.py`, `phase1/reward.py`, `phase1/skill_env.py` — 6-DOF 해석적 IK, 보상 모듈 v1, 4-Step 스킬 환경
 - `phase2/final_policy.py`, `phase2/train_phase2_final.py`, `phase2/eval_common.py` — `AsymmetricLayerNormSACPolicy` 및 3-Seed 재현 학습 코드
 - `docs/phase0_probe_results.md`, `docs/phase1_cand_c_pilot.md`, `docs/phase2_optimization_results.md` — Phase 0~2 전체 실험 보고서

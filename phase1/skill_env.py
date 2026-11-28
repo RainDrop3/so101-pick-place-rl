@@ -157,6 +157,8 @@ class PickPlaceSkill6DEnv(gym.Env):
 
         # Episode state
         self._phase = 0
+        self._hold_steps = 0
+        self._sim_step_hook: Any = None
         self._q_cmd = self._q_ready.copy()
         self._cmd_queue: deque[np.ndarray] = deque()
         self._delay_steps = 0
@@ -314,6 +316,8 @@ class PickPlaceSkill6DEnv(gym.Env):
             q_t[5] = (1.0 - s_grip) * q_start[5] + s_grip * q_end[5]
             self._apply_ctrl_with_latency(q_t)
             mujoco.mj_step(self.model, self.data)
+            if self._sim_step_hook is not None:
+                self._sim_step_hook(self)
 
             if track_cube_speed and (k % 5 == 0 or k == n_steps):
                 spd = self.mon.cube_speed(self.data)
@@ -399,6 +403,7 @@ class PickPlaceSkill6DEnv(gym.Env):
         self.data.time = 0.0
 
         self._phase = 0
+        self._hold_steps = 0
         self._q_cmd = self._q_ready.copy()
         self._cmd_queue = deque([self._q_ready.copy()] * max(1, self._delay_steps))
         self._has_lifted = False
@@ -665,6 +670,8 @@ class PickPlaceSkill6DEnv(gym.Env):
                 for _ in range(frame_skip):
                     self._apply_ctrl_with_latency(q_ret)
                     mujoco.mj_step(self.model, self.data)
+                    if self._sim_step_hook is not None:
+                        self._sim_step_hook(self)
                     c = self.mon.contacts(self.data)
                     if c["robot_cube"]:
                         robot_any = True
@@ -682,12 +689,14 @@ class PickPlaceSkill6DEnv(gym.Env):
                 if self._has_lifted and margin_now >= 0.0 and resting_now and released_now:
                     self._funnel["release"] = True
                     hold_steps += 1
+                    self._hold_steps = hold_steps
                     if hold_steps > max_hold_steps:
                         max_hold_steps = hold_steps
                     if hold_steps >= 41:
                         break
                 else:
                     hold_steps = 0
+                    self._hold_steps = 0
 
             final_margin_mm = self.mon.target_margin_mm(self.data)
             final_yaw_rad = self.mon.cube_yaw(self.data)
@@ -718,8 +727,21 @@ class PickPlaceSkill6DEnv(gym.Env):
         return self._build_obs(), float(reward), terminated, truncated, info
 
     def _final_info(self, *, success: bool, margin_mm: float, final_ym90: float) -> dict[str, Any]:
+        if success:
+            reason = "success_2s_hold"
+        elif self._phase == 0:
+            reason = "ik_unreachable"
+        elif self._phase == 1:
+            reason = "lift_failed"
+        elif float(self.data.time) > 30.0:
+            reason = "timeout_30s"
+        elif margin_mm < 0.0:
+            reason = "outside_target_square"
+        else:
+            reason = "hold_incomplete"
         return {
             "is_success": bool(success),
+            "termination_reason": reason,
             "margin_mm": float(margin_mm),
             "final_abs_ym90_deg": float(final_ym90),
             "elapsed_time_s": float(self.data.time),
