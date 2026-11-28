@@ -8,6 +8,7 @@ __pycache__/
 # Training outputs & large artifacts
 outputs/
 *.zip
+!models_rl/cand_c_phase2_best.zip
 *.mp4
 *.avi
 *.tar
