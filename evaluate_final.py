@@ -30,7 +30,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+# Set headless OpenGL backend BEFORE mujoco is imported via phase1.skill_env
+if "--record-video" in sys.argv and sys.platform != "win32" and "MUJOCO_GL" not in os.environ:
+    os.environ["MUJOCO_GL"] = "egl"
+
 import numpy as np
+import torch
 from stable_baselines3 import SAC
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -39,7 +44,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from phase1.skill_env import DRConfig, PickPlaceSkill6DEnv
 from phase2.eval_common import DEV_SEEDS, EVAL_MODES
-from phase2.final_policy import predict_actor_only, verify_actor_isolation
+from phase2.final_policy import load_policy_cpu, predict_actor_only, verify_actor_isolation
 
 DEFAULT_MODEL = REPO_ROOT / "models_rl" / "cand_c_phase2_best.zip"
 PHASE_NAMES = {
@@ -361,15 +366,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    if args.record_video is not None and "MUJOCO_GL" not in os.environ:
+    torch.set_num_threads(1)
+    if args.record_video is not None and sys.platform != "win32" and "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "egl"
 
     model_path = args.model.resolve()
     if not model_path.exists():
         raise FileNotFoundError(f"Model checkpoint not found: {model_path}")
 
-    print(f"Loading policy via SAC.load(): {model_path}", flush=True)
-    policy = SAC.load(str(model_path), device="cpu")
+    print(f"Loading policy on CPU via SAC.load(): {model_path}", flush=True)
+    policy = load_policy_cpu(model_path)
     iso = verify_actor_isolation(policy)
     print(f"24D real-world Actor isolation & LayerNorm check PASS: {iso}", flush=True)
 

@@ -47,15 +47,14 @@ def pin_to_cpu(requested_core: int | None) -> int:
 
 def main() -> None:
     modules = {
-        "train": "week12_sac.train",
-        "evaluate": "week12_sac.evaluate",
-        "visualize": "week12_sac.visualize",
-        "inspect": "week12_sac.inspect_environment",
+        "train": "phase2.train_phase2_final",
+        "evaluate": "evaluate_final",
+        "visualize": "visualize_final",
     }
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--cpu-core", type=int, help="default: highest allowed CPU")
-    parser.add_argument("--mode", choices=modules, default="train",
-                        help="default: train. Other arguments go to the selected module.")
+    parser.add_argument("--mode", choices=modules, default="evaluate",
+                        help="default: evaluate. Other arguments go to the selected module.")
     args, module_args = parser.parse_known_args()
     if sys.platform != "win32":
         parser.error("Use Windows Python in PowerShell to pin a Windows logical CPU.")

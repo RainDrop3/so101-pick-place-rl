@@ -125,6 +125,21 @@ class AsymmetricLayerNormSACPolicy(MultiInputPolicy):
         return LayerNormContinuousCritic(**critic_kwargs).to(self.device)
 
 
+def load_policy_cpu(model_path: str | Any) -> Any:
+    """Load AsymmetricLayerNormSACPolicy purely on CPU across Python/NumPy/Torch versions."""
+    from stable_baselines3 import SAC
+
+    th.set_num_threads(1)
+    return SAC.load(
+        str(model_path),
+        device="cpu",
+        custom_objects={
+            "policy_class": AsymmetricLayerNormSACPolicy,
+            "lr_schedule": lambda _: 0.0,
+        },
+    )
+
+
 def predict_actor_only(model: Any, obs: np.ndarray | dict[str, np.ndarray]) -> np.ndarray:
     """Deterministic inference using strictly 24D real-world actor observation."""
     actor_obs = obs["actor"] if isinstance(obs, dict) else obs

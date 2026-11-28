@@ -25,7 +25,7 @@ from pathlib import Path
 
 import mujoco.viewer
 import numpy as np
-from stable_baselines3 import SAC
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
@@ -33,7 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from phase1.skill_env import DRConfig, PickPlaceSkill6DEnv
 from phase2.eval_common import EVAL_MODES
-from phase2.final_policy import predict_actor_only, verify_actor_isolation
+from phase2.final_policy import load_policy_cpu, predict_actor_only, verify_actor_isolation
 
 DEFAULT_MODEL = REPO_ROOT / "models_rl" / "cand_c_phase2_best.zip"
 
@@ -81,8 +81,9 @@ def main() -> None:
         )
         sys.exit(1)
 
+    torch.set_num_threads(1)
     model_path = args.model.resolve()
-    policy = SAC.load(str(model_path), device="cpu")
+    policy = load_policy_cpu(model_path)
     iso = verify_actor_isolation(policy)
     print(f"Loaded: {model_path.name} | 24D Actor isolation PASS: {iso}", flush=True)
 

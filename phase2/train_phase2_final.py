@@ -14,6 +14,7 @@ NEVER uses Seed 0..9.
 
 from __future__ import annotations
 
+import argparse
 import json
 import shutil
 import sys
@@ -196,18 +197,30 @@ def overall_rank_key(seed_res: dict[str, Any]) -> tuple[float, float, float]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Train CandC-Phase2-Final (CPU-only default).")
+    parser.add_argument("--device", choices=["cpu", "cuda", "auto"], default="cpu")
+    parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--n-envs", type=int, default=4)
+    parser.add_argument("--seeds", type=int, nargs="+", default=TRAIN_SEEDS)
+    args = parser.parse_args()
+
+    torch.set_num_threads(max(1, int(args.threads)))
     t_all = time.perf_counter()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    dev_name = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
+    if args.device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        device = args.device
+    dev_name = torch.cuda.get_device_name(0) if device == "cuda" and torch.cuda.is_available() else "CPU"
     print(
         f"=== Phase 2 Final Combined Recipe (CandC-Phase2-Final: Asymmetric LayerNorm SAC) ===\n"
-        f"Device: {device} [{dev_name}] | Training Seeds: {TRAIN_SEEDS} | Dev Eval Seeds: 100..129",
+        f"Device: {device} [{dev_name}] | Threads: {args.threads} | n_envs: {args.n_envs} | "
+        f"Training Seeds: {args.seeds} | Dev Eval Seeds: 100..129",
         flush=True,
     )
 
     shared_eval_env = PickPlaceSkill6DEnv(dr_config=DRConfig.clean(), asymmetric=False)
 
-    per_seed = [train_one_seed(s, shared_eval_env, device=device) for s in TRAIN_SEEDS]
+    per_seed = [train_one_seed(s, shared_eval_env, device=device, n_envs=args.n_envs) for s in args.seeds]
     agg = aggregate_3seed_stats(per_seed)
 
     print("\n=== 3-Seed Reproducibility Summary (Mean +/- Std across seeds {42, 123, 777}) ===", flush=True)
