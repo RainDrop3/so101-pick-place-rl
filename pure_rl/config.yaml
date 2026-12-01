@@ -1,0 +1,173 @@
+# pure_rl configuration (10 Hz pure SAC, Advanced pick-and-place)
+# Every number used by env / reward / training lives here so runs are reproducible.
+
+versions:
+  env: pure_rl_10hz_v1
+  obs: obs66_priv25_v1
+  reward: v1.0
+
+sim:
+  model_xml: models/pick_place_scene.xml   # relative to repo root, never modified
+  frame_skip: 50          # 50 x 2 ms = 0.10 s per policy step (10 Hz)
+  max_steps: 300          # 300 x 0.10 s = 30.0 s physics time limit
+  settle_substeps: 50     # cube settles 0.1 s before the clock is reset to 0
+  time_limit_s: 30.0
+
+task:
+  ready_tcp: [0.23, 0.0, 0.14]
+  ready_pitch_deg: 55.0
+  ready_q4: 0.0
+  ready_grip: 0.50
+  # Episode fails when the cube leaves this box (cube center, m)
+  cube_x_bounds: [0.15, 0.45]
+  cube_y_bounds: [-0.15, 0.15]
+  cube_z_min_below_surface: 0.01
+
+action:
+  # Max change per 0.10 s step for a = +-1: dx, dy, dz [m], dpitch [rad], dq4 [rad], dgrip [rad]
+  scale: [0.015, 0.015, 0.015, 0.139626, 0.200, 0.200]
+
+shield:
+  x: [0.15, 0.44]
+  y: [-0.14, 0.14]
+  z_offset: [0.009, 0.20]          # relative to SURFACE_Z
+  pitch_deg: [30.0, 82.0]
+  q4: [-1.80, 1.80]
+  grip: [0.0, 0.65]
+  lead_m: 0.030                    # command may lead FK(q_meas) by at most this (or the current error)
+  pitch_search_step_deg: 2.0
+  translation_alphas: [0.5, 0.25, 0.0]
+  max_vel: [1.0, 1.0, 1.0, 1.5, 2.0, 2.0]   # rad/s, arm_driver nominal profile
+  monitor_min_mm: 18.0
+  monitor_scales: [0.5, 0.25, 0.0]
+  min_wrist_z: 0.022
+
+judge:
+  lift_height_m: 0.025             # cube bottom above surface
+  lift_streak_steps: 2             # consecutive steps to confirm a lift (0.2 s)
+  push_reset_height_m: 0.002
+  hold_steps: 21                   # (21 - 1) x 0.10 s = 2.00 s
+  release_grip_rad: 0.25           # jaw gap ~39 mm > cube diagonal 35.4 mm
+  release_sep_m: 0.035
+  retreat_xy_m: 0.090              # unoccluded top-view distance
+  success_key: is_success          # is_success (with retreat) | is_success_rule (rule text only)
+
+vision:
+  unlatch_xy_m: 0.090
+  ready_x_max: 0.235
+  ready_z_min: 0.120
+
+reward:
+  gamma: 0.99                      # must equal training.gamma
+  k_progress: 4.0
+  lift_bonus: 2.0
+  lift_lost_penalty: -3.0
+  quality_margin_w: 0.20
+  quality_margin_cap_mm: 12.5
+  quality_yaw_w: 0.80
+  collision: -1.5
+  monitor_clear_mm: 25.0
+  monitor_w: -0.5
+  push_w: -0.03
+  push_deadzone_mm: 0.5
+  shield_hard: -0.05
+  shield_vel: -0.03
+  time: -0.015
+  smooth_w: -0.06
+  action_l2_w: -0.01
+  success_bonus: 15.0
+  out_of_workspace: -2.0
+
+dr_presets:
+  clean:
+    enabled: false
+  train:
+    enabled: true
+    xy_bias_mm: 5.0
+    xy_jitter_mm: 1.0
+    yaw_noise_deg: 10.0
+    friction_scale: [0.70, 1.30]
+    mass_scale: [0.85, 1.15]
+    latency_ms: [0.0, 80.0]
+    joint_zero_deg: 0.0
+    vel_scale: [0.70, 1.00]
+  stress_ext:
+    enabled: true
+    xy_bias_mm: 6.0
+    xy_jitter_mm: 1.5
+    yaw_noise_deg: 12.0
+    friction_scale: [0.65, 1.35]
+    mass_scale: [0.85, 1.15]
+    latency_ms: [0.0, 100.0]
+    joint_zero_deg: 0.75
+    vel_scale: [0.70, 1.00]
+  std_stress:
+    enabled: true
+    xy_bias_mm: 5.0
+    xy_jitter_mm: 1.0
+    yaw_noise_deg: 10.0
+    friction_scale: [0.70, 1.30]
+    mass_scale: [0.90, 1.10]
+    latency_ms: [50.0, 50.0]
+    joint_zero_deg: 0.0
+    vel_scale: [1.00, 1.00]
+  hard_stress:
+    enabled: true
+    xy_bias_mm: 7.0
+    xy_jitter_mm: 1.5
+    yaw_noise_deg: 15.0
+    friction_scale: [0.60, 1.40]
+    mass_scale: [0.85, 1.15]
+    latency_ms: [80.0, 80.0]
+    joint_zero_deg: 1.0
+    vel_scale: [0.70, 0.70]
+
+start_states:
+  # Training-only reset distribution (never used in evaluation)
+  pre_grasp: {height_m: [0.03, 0.06], xy_offset_m: 0.010, pitch_deg: [65.0, 80.0], yaw_noise_deg: 15.0}
+  grasped: {height_m: [0.03, 0.06], xy_offset_m: 0.003, pitch_deg: [65.0, 78.0]}
+  above_target: {height_m: [0.02, 0.05], xy_offset_m: 0.015, pitch_deg: [48.0, 56.0]}
+  grasp_offset_m: 0.0135           # cube center sits this far from gripperframe along the closing axis
+  pin_substeps: 150
+  settle_substeps: 50
+  grip_close_cmd: 0.05
+  grip_preopen: 0.30
+  min_hold_height_m: 0.015
+  max_attempts: 5
+
+curriculum:
+  reset_mix:
+    enabled: true
+    initial: {ready: 0.4, pre_grasp: 0.2, grasped: 0.2, above_target: 0.2}
+    hold_frac: 0.2                 # keep initial mix until 20% of total steps
+    anneal_end_frac: 0.6           # 100% ready from 60% of total steps
+  dr_stages: [clean, train, stress_ext]
+  dr_gate_success: 0.70            # dev clean success needed to advance a DR stage
+  dr_min_dwell_steps: 50000
+
+training:
+  total_timesteps: 1000000
+  n_envs: 4
+  seed: 20000
+  buffer_size: 1000000
+  batch_size: 256
+  learning_rate: 3.0e-4
+  learning_starts: 10000
+  tau: 0.005
+  gamma: 0.99
+  ent_coef: auto_0.1
+  target_entropy: -5.0
+  train_freq: 1
+  gradient_steps: -1               # one gradient step per collected transition (UTD 1)
+  net_arch: [256, 256]
+  n_critics: 2
+  eval_freq: 50000
+  checkpoint_freq: 50000
+  stats_every_episodes: 100
+  device: auto
+  torch_threads: 1
+
+eval:
+  dev_seeds: [100, 129]            # inclusive; model selection only uses these
+  official_seeds: [0, 9]           # sealed final evaluation (Seed 0~9)
+  train_eval_modes: [clean, std_stress]
